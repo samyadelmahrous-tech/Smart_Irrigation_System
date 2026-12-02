@@ -1,0 +1,525 @@
+
+#define BLYNK_PRINT Serial
+
+// ==========================================
+// 1. Credentials and libraries
+// ==========================================
+
+#define BLYNK_TEMPLATE_ID "TMPL2kgNCSLFY"
+#define BLYNK_TEMPLATE_NAME "smart irrigation system"
+#define BLYNK_AUTH_TOKEN "             "
+
+#include <WiFi.h>
+#include <BlynkSimpleEsp32.h>
+#include <DHT.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <FirebaseESP32.h>
+#include <time.h>
+
+char ssid[] = "        ";
+char pass[] = "          ";
+
+#define FIREBASE_HOST "smart-irrigation-assignment-default-rtdb.firebaseio.com"
+#define FIREBASE_AUTH "xaSkNghnL488bk8nvxhkykCu5MWrz0yTjuo5itZ6"
+
+FirebaseData firebaseData;
+FirebaseAuth auth;
+FirebaseConfig config;
+
+// ==========================================
+// 2. Hardware
+// ==========================================
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+#define SOIL_PIN   34
+#define LDR_PIN    35
+#define TDS_PIN    32
+#define PUMP_PIN   26
+#define BUTTON_PIN 14
+#define DHT_PIN    4
+#define DHTTYPE    DHT11
+
+DHT dht(DHT_PIN, DHTTYPE);
+
+// ==========================================
+// 3. Settings
+// ==========================================
+
+const int AIR_VALUE   = 4095;
+const int WATER_VALUE = 1150;
+
+const int DRY_PERCENT = 35;
+const int WET_PERCENT = 40;
+
+const float TEMP_ON = 30.0;
+const float TEMP_OFF = 29.0;
+
+const int LIGHT_ON = 40;
+const int LIGHT_OFF = 35;
+
+const bool LDR_INVERT = false;
+
+// TDS Settings
+const float TDS_VREF = 3.3;
+const int TDS_ADC_MAX = 4095;
+
+// ==========================================
+// 4. State
+// ==========================================
+
+bool autoMode = false;
+bool manualPump = false;
+
+BlynkTimer timer;
+
+int global_soilPercent = 0;
+int global_ldrPercent = 0;
+
+float global_temp = 0.0;
+float global_hum = 0.0;
+float global_tdsValue = 0.0;
+
+bool global_pumpState = false;
+
+bool tempBlocked = false;
+bool lightBlocked = false;
+
+// Button
+const unsigned long DEBOUNCE_MS = 30;
+const unsigned long LONG_PRESS_MS = 400;
+
+bool lastRawButton = HIGH;
+bool stableButton = HIGH;
+
+unsigned long lastButtonChange = 0;
+unsigned long buttonPressTime = 0;
+
+bool isLongPressHandled = false;
+
+// ==========================================
+// 5. Helpers
+// ==========================================
+
+int getReading(int pin) {
+
+  long sum = 0;
+
+  for (int i = 0; i < 10; i++) {
+    sum += analogRead(pin);
+    delay(2);
+  }
+
+  return sum / 10;
+}
+
+// ==========================================
+// TDS Sensor
+// ==========================================
+
+float readTDS() {
+
+  int rawTDS = getReading(TDS_PIN);
+
+  float voltage = rawTDS * TDS_VREF / TDS_ADC_MAX;
+
+  float temperatureCoefficient =
+      1.0 + 0.02 * (global_temp - 25.0);
+
+  float compensationVoltage =
+      voltage / temperatureCoefficient;
+
+  float tdsValue =
+      (133.42 * compensationVoltage * compensationVoltage *
+       compensationVoltage
+       - 255.86 * compensationVoltage * compensationVoltage
+       + 857.39 * compensationVoltage) * 0.5;
+
+  if (rawTDS == 0) {
+    tdsValue = 0;
+  }
+
+  return max(0.0f, tdsValue);
+}
+
+// ==========================================
+// Pump
+// ==========================================
+
+void setPump(bool on) {
+
+digitalWrite(PUMP_PIN, on ? HIGH : LOW);
+  global_pumpState = on;
+}
+
+// ==========================================
+// LCD
+// ==========================================
+
+void updateScreen() {
+
+  char line0[17], line1[17];
+
+  snprintf(line0, sizeof(line0),
+           "T:%d H:%d L:%d",
+           (int)global_temp,
+           (int)global_hum,
+           global_ldrPercent);
+
+  snprintf(line1, sizeof(line1),
+           "S:%d%% P:%s%s",
+           global_soilPercent,
+           global_pumpState ? "ON " : "OFF",
+           autoMode ? "[A]" : "[M]");
+
+  char out0[17], out1[17];
+
+  snprintf(out0, sizeof(out0), "%-16s", line0);
+  snprintf(out1, sizeof(out1), "%-16s", line1);
+
+  lcd.setCursor(0, 0);
+  lcd.print(out0);
+
+  lcd.setCursor(0, 1);
+  lcd.print(out1);
+}
+
+// ==========================================
+// 6. Firebase Upload
+// ==========================================
+
+void uploadToFirebase() {
+
+  if (WiFi.status() != WL_CONNECTED || !Firebase.ready())
+    return;
+
+  FirebaseJson json;
+
+  json.set("soil", global_soilPercent);
+  json.set("light", global_ldrPercent);
+  json.set("temp", global_temp);
+  json.set("hum", global_hum);
+  json.set("tds", global_tdsValue);
+  json.set("pump", global_pumpState ? "ON" : "OFF");
+
+  time_t now = time(nullptr);
+
+  if (now > 100000)
+    json.set("ts", (int)now);
+
+  if (Firebase.pushJSON(firebaseData, "/SensorReadings", json)) {
+
+    Serial.println("Data pushed to Firebase");
+
+  } else {
+
+    Serial.print("Firebase error: ");
+    Serial.println(firebaseData.errorReason());
+  }
+}
+
+// ==========================================
+// 7. Pump Control
+// SOIL SENSOR ONLY
+// ==========================================
+
+void applyPump() {
+
+  if (global_soilPercent < DRY_PERCENT) {
+
+    setPump(true);
+
+  }
+
+  else if (global_soilPercent >= WET_PERCENT) {
+
+    setPump(false);
+  }
+
+  // Between 35% and 40% keep previous state
+
+  updateScreen();
+}
+
+// ==========================================
+// Threshold Alerts
+// ==========================================
+
+bool tempAlertActive = false;
+bool lightAlertActive = false;
+
+void pushAlert(const char* type, float value, float threshold) {
+
+  if (WiFi.status() != WL_CONNECTED || !Firebase.ready())
+    return;
+
+  FirebaseJson json;
+
+  json.set("type", type);
+  json.set("value", value);
+  json.set("threshold", threshold);
+
+  time_t now = time(nullptr);
+
+  if (now > 100000)
+    json.set("ts", (int)now);
+
+  if (Firebase.pushJSON(firebaseData, "/Alerts", json)) {
+
+    Serial.print("Alert sent: ");
+    Serial.println(type);
+
+  } else {
+
+    Serial.print("Alert failed: ");
+    Serial.println(firebaseData.errorReason());
+  }
+}
+
+void checkAlerts() {
+
+  if (global_temp >= TEMP_ON && !tempAlertActive) {
+
+    tempAlertActive = true;
+
+    pushAlert("TEMP_HIGH", global_temp, TEMP_ON);
+
+  } else if (global_temp < TEMP_OFF) {
+
+    tempAlertActive = false;
+  }
+
+  if (global_ldrPercent >= LIGHT_ON && !lightAlertActive) {
+
+    lightAlertActive = true;
+
+    pushAlert("LIGHT_HIGH", global_ldrPercent, LIGHT_ON);
+
+  } else if (global_ldrPercent < LIGHT_OFF) {
+
+    lightAlertActive = false;
+  }
+}
+
+// ==========================================
+// 8. Sensors + Blynk
+// ==========================================
+
+void smartLogic() {
+
+  // SOIL SENSOR
+
+  int rawSoil = getReading(SOIL_PIN);
+
+  global_soilPercent = constrain(
+      map(rawSoil, AIR_VALUE, WATER_VALUE, 0, 100),
+      0, 100
+  );
+
+  // LDR SENSOR
+
+  int rawLdr = getReading(LDR_PIN);
+
+  int ldr = constrain(
+      map(rawLdr, 0, 4095, 0, 100),
+      0, 100
+  );
+
+  global_ldrPercent = LDR_INVERT ? 100 - ldr : ldr;
+
+  // DHT11 SENSOR
+
+  float h = dht.readHumidity();
+  float t = dht.readTemperature();
+
+  if (!isnan(h) && !isnan(t)) {
+
+    global_hum = h;
+    global_temp = t;
+  }
+
+  // TDS SENSOR
+
+  global_tdsValue = readTDS();
+
+  // BLYNK
+
+  Blynk.virtualWrite(V2, global_soilPercent);
+  Blynk.virtualWrite(V3, global_ldrPercent);
+  Blynk.virtualWrite(V4, global_temp);
+  Blynk.virtualWrite(V5, global_hum);
+  Blynk.virtualWrite(V6, global_tdsValue);
+
+  // ALERTS
+
+  checkAlerts();
+
+  // PUMP CONTROL
+
+  applyPump();
+}
+
+// ==========================================
+// 9. Button
+// ==========================================
+
+void handleButton() {
+
+  bool raw = digitalRead(BUTTON_PIN);
+
+  if (raw != lastRawButton) {
+
+    lastRawButton = raw;
+    lastButtonChange = millis();
+  }
+
+  if (millis() - lastButtonChange > DEBOUNCE_MS &&
+      raw != stableButton) {
+
+    stableButton = raw;
+
+    if (stableButton == LOW) {
+
+      buttonPressTime = millis();
+      isLongPressHandled = false;
+
+    } else {
+
+      if (isLongPressHandled) {
+
+        manualPump = false;
+
+        applyPump();
+
+        Blynk.virtualWrite(V1, 0);
+
+      } else {
+
+        autoMode = !autoMode;
+
+        manualPump = false;
+
+        applyPump();
+
+        Blynk.virtualWrite(V0, autoMode);
+        Blynk.virtualWrite(V1, 0);
+      }
+    }
+  }
+
+  if (stableButton == LOW && !autoMode &&
+      !isLongPressHandled &&
+      millis() - buttonPressTime > LONG_PRESS_MS) {
+
+    manualPump = true;
+    isLongPressHandled = true;
+
+    applyPump();
+
+    Blynk.virtualWrite(V1, 1);
+  }
+}
+
+// ==========================================
+// 10. Blynk callbacks
+// ==========================================
+
+BLYNK_CONNECTED() {
+
+  Blynk.syncVirtual(V0);
+  Blynk.syncVirtual(V1);
+}
+
+BLYNK_WRITE(V0) {
+
+  autoMode = param.asInt();
+
+  applyPump();
+}
+
+BLYNK_WRITE(V1) {
+
+  manualPump = param.asInt();
+
+  applyPump();
+}
+
+// ==========================================
+// 11. Setup / Loop
+// ==========================================
+
+void setup() {
+
+  Serial.begin(115200);
+
+  delay(500);
+
+  // RELAY
+
+ digitalWrite(PUMP_PIN, LOW);
+
+  pinMode(PUMP_PIN, OUTPUT);
+
+  // TDS
+
+  pinMode(TDS_PIN, INPUT);
+
+  // BUTTON
+
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+
+  // DHT
+
+  dht.begin();
+
+  // LCD
+
+  Wire.begin();
+
+  lcd.begin();
+
+  lcd.backlight();
+
+  lcd.setCursor(0, 0);
+
+  lcd.print("System Starting.");
+
+  // WIFI + BLYNK
+
+  Blynk.begin(BLYNK_AUTH_TOKEN, ssid, pass);
+
+  Serial.println("Wi-Fi + Blynk connected");
+
+  // NTP
+
+  configTime(2 * 3600, 0, "pool.ntp.org");
+
+  // FIREBASE
+
+  config.host = FIREBASE_HOST;
+
+  config.signer.tokens.legacy_token = FIREBASE_AUTH;
+
+  Firebase.begin(&config, &auth);
+
+  Firebase.reconnectWiFi(true);
+
+  // TIMERS
+
+  timer.setInterval(1000L, smartLogic);
+
+  timer.setInterval(30000L, uploadToFirebase);
+}
+
+void loop() {
+
+  Blynk.run();
+
+  timer.run();
+
+  handleButton();
+}
+
+
+
