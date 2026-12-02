@@ -57,7 +57,7 @@ This repository contains the project source code, technical report, and related 
 
 Project Team
 
-Group 4
+Group 1
 
 Higher Technological Institute (H.T.I.)
 
